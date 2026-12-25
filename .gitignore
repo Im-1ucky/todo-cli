@@ -1,0 +1,5 @@
+todo
+todo-cli
+*.exe
+.todo-log.md
+.git/TODO_PENDING
