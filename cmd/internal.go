@@ -163,7 +163,7 @@ var internalHookCmd = &cobra.Command{
 			if strings.TrimSpace(existingContent) == "" {
 				finalLog = entry
 			} else {
-				finalLog = strings.TrimRight(existingContent, "\n") + "\n\n" + entry
+				finalLog = strings.TrimRight(entry, "\n") + "\n\n" + strings.TrimLeft(existingContent, "\n")
 			}
 
 			_ = os.WriteFile(logPath, []byte(finalLog), 0644)
