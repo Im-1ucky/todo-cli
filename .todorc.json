@@ -1,0 +1,9 @@
+{
+  "todoFile": "TODO.md",
+  "pruneOnCommit": true,
+  "autoCommitMessage": true,
+  "commitPrefix": "chore: ",
+  "removeEmptyHeadings": true,
+  "logCompleted": true,
+  "logFile": ".todo-log.md"
+}

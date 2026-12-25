@@ -4,10 +4,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/Im-1ucky/todo-cli/internal/git"
 	"github.com/spf13/cobra"
 )
+
+var hookNames = []string{"pre-commit", "prepare-commit-msg", "post-commit", "post-rewrite"}
 
 var hookCmd = &cobra.Command{
 	Use:   "hook",
@@ -16,7 +19,7 @@ var hookCmd = &cobra.Command{
 
 var hookInstallCmd = &cobra.Command{
 	Use:   "install",
-	Short: "Install git hooks (pre-commit, prepare-commit-msg, post-commit)",
+	Short: "Install git hooks (pre-commit, prepare-commit-msg, post-commit, post-rewrite)",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if err := installAllHooks(); err != nil {
 			return err
@@ -35,7 +38,6 @@ var hookUninstallCmd = &cobra.Command{
 			return fmt.Errorf("not a git repository or failed to get hooks dir: %w", err)
 		}
 
-		hookNames := []string{"pre-commit", "prepare-commit-msg", "post-commit"}
 		for _, name := range hookNames {
 			path := filepath.Join(hooksDir, name)
 			data, err := os.ReadFile(path)
@@ -63,20 +65,7 @@ func init() {
 const managedMarker = "# todo-cli-managed"
 
 func hasManagedMarker(content string) bool {
-	return len(content) > 0 && containsString(content, managedMarker)
-}
-
-func containsString(s, substr string) bool {
-	return len(s) >= len(substr) && searchStr(s, substr)
-}
-
-func searchStr(s, substr string) bool {
-	for i := 0; i <= len(s)-len(substr); i++ {
-		if s[i:i+len(substr)] == substr {
-			return true
-		}
-	}
-	return false
+	return len(content) > 0 && strings.Contains(content, managedMarker)
 }
 
 func installAllHooks() error {
@@ -89,7 +78,11 @@ func installAllHooks() error {
 		return err
 	}
 
-	hookNames := []string{"pre-commit", "prepare-commit-msg", "post-commit"}
+	execPath, err := os.Executable()
+	if err != nil {
+		execPath = "todo-cli"
+	}
+
 	for _, name := range hookNames {
 		path := filepath.Join(hooksDir, name)
 		
@@ -100,7 +93,18 @@ func installAllHooks() error {
 			}
 		}
 
-		script := fmt.Sprintf("#!/bin/sh\n%s\n# Do not edit manually. Managed by todo-cli.\nif command -v todo >/dev/null 2>&1; then\n    exec todo _hook %s \"$@\"\nelif command -v todo-cli >/dev/null 2>&1; then\n    exec todo-cli _hook %s \"$@\"\nelse\n    exec ./todo-cli _hook %s \"$@\"\nfi\n", managedMarker, name, name, name)
+		script := fmt.Sprintf(`#!/bin/sh
+%s
+# Do not edit manually. Managed by todo-cli.
+if command -v todo-cli >/dev/null 2>&1; then
+    exec todo-cli _hook %s "$@"
+elif [ -x "%s" ]; then
+    exec "%s" _hook %s "$@"
+else
+    echo "todo-cli not found in PATH or at %s" >&2
+    exit 1
+fi
+`, managedMarker, name, execPath, execPath, name, execPath)
 
 		if err := os.WriteFile(path, []byte(script), 0755); err != nil {
 			return fmt.Errorf("failed to write hook %s: %w", name, err)

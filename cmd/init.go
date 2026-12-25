@@ -4,29 +4,29 @@ import (
 	_ "embed"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/Im-1ucky/todo-cli/internal/config"
+	"github.com/Im-1ucky/todo-cli/internal/git"
 	"github.com/spf13/cobra"
 )
 
+var forceInit bool
+
 //go:embed todo.md
 var defaultTodoTemplate string
-
-var forceInit bool
 
 var initCmd = &cobra.Command{
 	Use:   "init",
 	Short: "Initialize TODO.md, .todorc.json, and git hooks",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		cfg, err := config.Load(".todorc.json")
+		root, err := git.RepoRoot()
 		if err != nil {
-			return fmt.Errorf("failed to load config: %w", err)
+			root = "."
 		}
 
-		todoFile := cfg.TodoFile
-		if todoFile == "" {
-			todoFile = "TODO.md"
-		}
+		todoFile := filepath.Join(root, "TODO.md")
+		rcPath := filepath.Join(root, ".todorc.json")
 
 		// Create TODO.md if missing or force
 		if _, err := os.Stat(todoFile); os.IsNotExist(err) || forceInit {
@@ -39,8 +39,8 @@ var initCmd = &cobra.Command{
 		}
 
 		// Create .todorc.json if missing or force
-		if _, err := os.Stat(".todorc.json"); os.IsNotExist(err) || forceInit {
-			if err := config.Save(".todorc.json", config.Default()); err != nil {
+		if _, err := os.Stat(rcPath); os.IsNotExist(err) || forceInit {
+			if err := config.Save(rcPath, config.Default()); err != nil {
 				return fmt.Errorf("failed to write .todorc.json: %w", err)
 			}
 			fmt.Println("Created .todorc.json")
@@ -49,7 +49,7 @@ var initCmd = &cobra.Command{
 		}
 
 		// Also install git hooks
-		if err := installHooks(); err != nil {
+		if err := installAllHooks(); err != nil {
 			return fmt.Errorf("failed to install git hooks: %w", err)
 		}
 
@@ -61,8 +61,4 @@ var initCmd = &cobra.Command{
 func init() {
 	initCmd.Flags().BoolVarP(&forceInit, "force", "f", false, "Overwrite existing configuration and todo files")
 	rootCmd.AddCommand(initCmd)
-}
-
-func installHooks() error {
-	return installAllHooks()
 }

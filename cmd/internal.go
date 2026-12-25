@@ -1,6 +1,8 @@
 package cmd
 
 import (
+	"bufio"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -23,17 +25,21 @@ var internalHookCmd = &cobra.Command{
 		hookName := args[0]
 		hookArgs := args[1:]
 
-		cfg, err := config.Load(".todorc.json")
-		if err != nil {
-			cfg = config.Default()
-		}
-
 		root, err := git.RepoRoot()
 		if err != nil {
 			root = "."
 		}
 
-		pendingPath := filepath.Join(root, ".git", "TODO_PENDING")
+		rcPath := filepath.Join(root, ".todorc.json")
+		cfg, err := config.Load(rcPath)
+		if err != nil {
+			cfg = config.Default()
+		}
+
+		pendingPath, err := git.GitPath("TODO_PENDING")
+		if err != nil {
+			pendingPath = filepath.Join(root, ".git", "TODO_PENDING")
+		}
 
 		switch hookName {
 		case "pre-commit":
@@ -44,9 +50,11 @@ var internalHookCmd = &cobra.Command{
 			}
 
 			res := parser.ParseAndPrune(string(contentBytes), cfg.RemoveEmptyHeadings)
-			if len(res.CheckedTasks) > 0 {
-				pendingContent := strings.Join(res.CheckedTasks, "\n") + "\n"
-				_ = os.WriteFile(pendingPath, []byte(pendingContent), 0644)
+			if len(res.CheckedItems) > 0 {
+				pendingData, err := json.Marshal(res.CheckedItems)
+				if err == nil {
+					_ = os.WriteFile(pendingPath, pendingData, 0644)
+				}
 
 				if cfg.PruneOnCommit {
 					if err := os.WriteFile(todoPath, []byte(res.NewContent), 0644); err != nil {
@@ -84,11 +92,15 @@ var internalHookCmd = &cobra.Command{
 				return nil
 			}
 
-			tasks := strings.Split(strings.TrimSpace(string(pendingData)), "\n")
+			var items []parser.CheckedTask
+			if err := json.Unmarshal(pendingData, &items); err != nil {
+				return nil
+			}
+
 			var validTasks []string
-			for _, t := range tasks {
-				if strings.TrimSpace(t) != "" {
-					validTasks = append(validTasks, strings.TrimSpace(t))
+			for _, item := range items {
+				if strings.TrimSpace(item.Text) != "" {
+					validTasks = append(validTasks, strings.TrimSpace(item.Text))
 				}
 			}
 
@@ -117,15 +129,12 @@ var internalHookCmd = &cobra.Command{
 				return nil
 			}
 
-			tasks := strings.Split(strings.TrimSpace(string(pendingData)), "\n")
-			var validTasks []string
-			for _, t := range tasks {
-				if strings.TrimSpace(t) != "" {
-					validTasks = append(validTasks, strings.TrimSpace(t))
-				}
+			var items []parser.CheckedTask
+			if err := json.Unmarshal(pendingData, &items); err != nil {
+				return nil
 			}
 
-			if len(validTasks) == 0 {
+			if len(items) == 0 {
 				return nil
 			}
 
@@ -134,26 +143,177 @@ var internalHookCmd = &cobra.Command{
 				hash = "HEAD"
 			}
 
-			logPath := filepath.Join(root, cfg.LogFile)
-			var logLines []string
-			for _, task := range validTasks {
-				logLines = append(logLines, fmt.Sprintf("- [x] %s (`%s`)", task, hash))
+			subject, err := git.CommitSubject("HEAD")
+			if err != nil {
+				subject = "Commit"
 			}
 
-			f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+			entry := formatPostCommitLog(items, hash, subject)
+			if entry == "" {
+				return nil
+			}
+
+			logPath := filepath.Join(root, cfg.LogFile)
+			existingContent := ""
+			if data, err := os.ReadFile(logPath); err == nil {
+				existingContent = string(data)
+			}
+
+			var finalLog string
+			if strings.TrimSpace(existingContent) == "" {
+				finalLog = entry
+			} else {
+				finalLog = strings.TrimRight(existingContent, "\n") + "\n\n" + entry
+			}
+
+			_ = os.WriteFile(logPath, []byte(finalLog), 0644)
+
+		case "post-rewrite":
+			if len(hookArgs) == 0 {
+				return nil
+			}
+			reason := hookArgs[0]
+			if reason != "amend" && reason != "rebase" {
+				return nil
+			}
+
+			if !cfg.LogCompleted {
+				return nil
+			}
+
+			logPath := filepath.Join(root, cfg.LogFile)
+			if _, err := os.Stat(logPath); os.IsNotExist(err) {
+				return nil
+			}
+
+			type hashPair struct {
+				oldHash string
+				newHash string
+			}
+			var pairs []hashPair
+			scanner := bufio.NewScanner(os.Stdin)
+			for scanner.Scan() {
+				line := strings.TrimSpace(scanner.Text())
+				if line == "" {
+					continue
+				}
+				fields := strings.Fields(line)
+				if len(fields) >= 2 {
+					pairs = append(pairs, hashPair{
+						oldHash: fields[0],
+						newHash: fields[1],
+					})
+				}
+			}
+
+			if len(pairs) == 0 {
+				return nil
+			}
+
+			logBytes, err := os.ReadFile(logPath)
 			if err != nil {
 				return nil
 			}
-			defer f.Close()
+			logContent := string(logBytes)
+			changed := false
 
-			for _, line := range logLines {
-				_, _ = f.WriteString(line + "\n")
+			for _, p := range pairs {
+				oldShort := p.oldHash
+				if len(oldShort) > 7 {
+					oldShort = oldShort[:7]
+				}
+				newShort := p.newHash
+				if len(newShort) > 7 {
+					newShort = newShort[:7]
+				}
+
+				newSubject, _ := git.CommitSubject(p.newHash)
+				if newSubject == "" {
+					newSubject = "Commit"
+				}
+
+				newLogContent := updateRewriteHeading(logContent, oldShort, newShort, newSubject)
+				if newLogContent != logContent {
+					logContent = newLogContent
+					changed = true
+				}
 			}
-			_ = git.Add(cfg.LogFile)
+
+			if changed {
+				_ = os.WriteFile(logPath, []byte(logContent), 0644)
+			}
 		}
 
 		return nil
 	},
+}
+
+// formatPostCommitLog groups tasks by section (first-seen order) and formats
+// a log entry under a commit heading. Tasks with empty text are skipped;
+// tasks with no section are listed directly under the commit heading.
+func formatPostCommitLog(items []parser.CheckedTask, hash, subject string) string {
+	type sectionGroup struct {
+		Section string
+		Tasks   []string
+	}
+	var groups []sectionGroup
+	sectionMap := make(map[string]int)
+
+	for _, item := range items {
+		text := strings.TrimSpace(item.Text)
+		if text == "" {
+			continue
+		}
+		sec := item.Section
+		idx, exists := sectionMap[sec]
+		if !exists {
+			sectionMap[sec] = len(groups)
+			groups = append(groups, sectionGroup{Section: sec, Tasks: []string{text}})
+		} else {
+			groups[idx].Tasks = append(groups[idx].Tasks, text)
+		}
+	}
+
+	if len(groups) == 0 {
+		return ""
+	}
+
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("## `%s` — %s\n", hash, subject))
+	for _, g := range groups {
+		if g.Section != "" {
+			sb.WriteString(fmt.Sprintf("### %s\n", g.Section))
+		}
+		for _, t := range g.Tasks {
+			sb.WriteString(fmt.Sprintf("- [x] %s\n", t))
+		}
+	}
+	return sb.String()
+}
+
+func updateRewriteHeading(content, oldShort, newShort, newSubject string) string {
+	lines := strings.Split(content, "\n")
+	var updated []string
+	for _, line := range lines {
+		if strings.HasPrefix(line, "## `"+oldShort) {
+			line = fmt.Sprintf("## `%s` — %s", newShort, newSubject)
+			updated = append(updated, line)
+			continue
+		}
+
+		idx := strings.Index(line, "(`"+oldShort)
+		if idx != -1 {
+			closeParen := strings.Index(line[idx:], ")")
+			if closeParen != -1 {
+				endIdx := idx + closeParen + 1
+				oldSub := line[idx:endIdx]
+				newSub := fmt.Sprintf("(`%s`)", newShort)
+				line = strings.Replace(line, oldSub, newSub, 1)
+			}
+		}
+		updated = append(updated, line)
+	}
+	return strings.Join(updated, "\n")
 }
 
 func init() {

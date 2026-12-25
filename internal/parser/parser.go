@@ -1,16 +1,24 @@
 package parser
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 )
 
+type CheckedTask struct {
+	Section string `json:"section"`
+	Text    string `json:"text"`
+}
+
 type ParseResult struct {
-	CheckedTasks []string
+	CheckedTasks []string      // Backward compatibility
+	CheckedItems []CheckedTask // Grouped by section
 	NewContent   string
 }
 
-var taskRegex = regexp.MustCompile(`^(\s*[-*]\s+\[[xX]\]\s+)(.*)$`)
+var checkedRe = regexp.MustCompile(`^\s*[-*]\s*\[\s*[xX]\s*\]\s+(.+?)\s*$`)
+var uncheckedRe = regexp.MustCompile(`^(\s*)([-*])\s*\[\s*\]\s+(.+?)\s*$`)
 var headingRegex = regexp.MustCompile(`^(#{1,6})\s+(.*)$`)
 
 type headingBlock struct {
@@ -24,12 +32,30 @@ func ParseAndPrune(content string, removeEmptyHeadings bool) ParseResult {
 	lines := strings.Split(content, "\n")
 
 	var checkedTasks []string
+	var checkedItems []CheckedTask
 	var keptLines []string
+	currentSection := ""
 
 	for _, line := range lines {
-		if matches := taskRegex.FindStringSubmatch(line); matches != nil {
-			taskText := strings.TrimSpace(matches[2])
+		if hm := headingRegex.FindStringSubmatch(line); hm != nil {
+			currentSection = strings.TrimSpace(hm[2])
+			keptLines = append(keptLines, line)
+			continue
+		}
+
+		if matches := checkedRe.FindStringSubmatch(line); matches != nil {
+			taskText := strings.TrimSpace(matches[1])
 			checkedTasks = append(checkedTasks, taskText)
+			checkedItems = append(checkedItems, CheckedTask{
+				Section: currentSection,
+				Text:    taskText,
+			})
+		} else if umatches := uncheckedRe.FindStringSubmatch(line); umatches != nil {
+			indent := umatches[1]
+			bullet := umatches[2]
+			taskText := umatches[3]
+			normalizedLine := fmt.Sprintf("%s%s [ ] %s", indent, bullet, taskText)
+			keptLines = append(keptLines, normalizedLine)
 		} else {
 			keptLines = append(keptLines, line)
 		}
@@ -47,6 +73,7 @@ func ParseAndPrune(content string, removeEmptyHeadings bool) ParseResult {
 
 	return ParseResult{
 		CheckedTasks: checkedTasks,
+		CheckedItems: checkedItems,
 		NewContent:   newContent,
 	}
 }
